@@ -1,68 +1,149 @@
-# README
+# Ansible Role: Ludus Mattermost
 
-This template includes a task yml for caching downloads to the Ludus host (download_file.yml) as well as GitHub action to push the role to Ansible Galaxy when a tag is created in git. You'll need to get a [Galaxy token](https://galaxy.ansible.com/ui/token/) and set it as `GALAXY_API_KEY` in [Github Secrets](https://docs.github.com/en/actions/security-guides/using-secrets-in-github-actions#creating-secrets-for-a-repository) for the Ansible Galaxy deployment to work correctly.
+An Ansible role for [Ludus](https://ludus.cloud) that installs Mattermost Team
+Edition on an Ubuntu server. It installs and configures PostgreSQL, Mattermost,
+systemd, and an NGINX reverse proxy.
 
-Remove this section, and replace all `{{ variable }}` strings. Write your tasks in `./tasks/main.yml`
-
-# Ansible Role: {{ Thing }} ([Ludus](https://ludus.cloud))
-
-An Ansible Role that installs [{{ Something }}](https://example.com) on {{ type of host }} and optionally configures [{{ Another Thing }}](https://example).
+The implementation was inspired by
+[`tjtoml/ansible-role-mattermost`](https://github.com/tjtoml/ansible-role-mattermost),
+but has been rewritten for supported Ubuntu and Mattermost releases.
 
 > [!WARNING]
-> This is a warning about something in this role
+> The default configuration serves Mattermost over plain HTTP. This is suitable
+> for an isolated Ludus lab network. Configure TLS before exposing it to any
+> untrusted network.
 
 ## Requirements
 
-None.
+- Ubuntu 22.04 or 24.04 (64-bit x86)
+- Ansible 2.15 or newer
+- `community.postgresql` collection
+- Internet access from the Ludus host for the checksum-pinned Mattermost archive
+
+Install the collection manually when developing outside Ludus:
+
+```shell
+ansible-galaxy collection install -r requirements.yml
+```
 
 ## Role Variables
 
-Available variables are listed below, along with default values (see `defaults/main.yml`):
+The most commonly changed variables are shown below. See
+[`defaults/main.yml`](defaults/main.yml) for the complete list.
 
-    # This is a comment explaining the variable below
-    ludus_thing_variable1: true
+```yaml
+ludus_mattermost_version: "11.9.0"
+ludus_mattermost_site_url: "http://{{ ansible_host | default(ansible_default_ipv4.address) }}"
+ludus_mattermost_listen_address: ":8065"
+ludus_mattermost_database_name: mattermost
+ludus_mattermost_database_user: mmuser
 
-## Dependencies
+# Empty means generate a 48-character password once and retain it on the VM.
+ludus_mattermost_database_password: ""
 
-None.
+ludus_mattermost_nginx_enabled: true
+ludus_mattermost_nginx_listen_port: 80
+ludus_mattermost_nginx_server_name: "_"
+
+# Teams are required when users are declared.
+ludus_mattermost_teams:
+  - name: ludus
+    display_name: Ludus
+    private: true
+
+# Password, Mattermost role, and at least one team membership are required.
+ludus_mattermost_users:
+  - username: andrew
+    password: password
+    mattermost_role: system_admin
+    teams:
+      - name: ludus
+        role: team_admin
+  - username: elastic
+    password: password
+    mattermost_role: system_user
+    teams:
+      - name: ludus
+        role: team_user
+```
+
+User entries also support `email`, `first_name`, `last_name`, `nickname`,
+and `email_verified`. `mattermost_role` must be `system_user` or
+`system_admin`. Each entry in `teams` must reference a team declared in
+`ludus_mattermost_teams` and set `role` to `team_user` or `team_admin`.
+When `email` is omitted, the role uses `<username>@mattermost.local`.
+
+Users and teams are created only when absent. Existing passwords are not
+modified, while declared system and team roles are reconciled on every run.
+The role does not remove undeclared users, teams, or memberships. Set
+`ludus_mattermost_verify_user_logins: true` to test each declared credential
+through the NGINX login endpoint during deployment. When users are declared,
+at least one must have `mattermost_role: system_admin`; the role uses that
+account in a short-lived localhost API session to reconcile team roles, then
+logs it out.
 
 ## Example Playbook
 
 ```yaml
-- hosts: {{ thing }}_hosts
+---
+- name: Install Mattermost
+  hosts: mattermost_hosts
   roles:
-    - {{ your github username }}.{{ this repo name }}
+    - ludus-role-mattermost
   vars:
-    {{ role vars here }}
+    ludus_mattermost_site_url: http://10.2.99.30
 ```
 
 ## Example Ludus Range Config
 
 ```yaml
 ludus:
-  - vm_name: "{{ range_id }}-ad-dc-win2022-server-x64-1"
-    hostname: "{{ range_id }}-DC01-2022"
-    template: win2022-server-x64-template
-    vlan: 10
-    ip_last_octet: 11
-    ram_gb: 6
-    cpus: 4
-    windows:
-      sysprep: true
-    domain:
-      fqdn: ludus.domain
-      role: primary-dc
+  - vm_name: "{{ range_id }}-mattermost"
+    hostname: "{{ range_id }}-mattermost"
+    template: ubuntu-22.04-x64-server-template
+    vlan: 99
+    ip_last_octet: 30
+    ram_gb: 4
+    cpus: 2
+    linux: true
     roles:
-      - {{ your github username }}.{{ this repo name }}
+      - ludus-role-mattermost
     role_vars:
-      {{ example role var usage }}
+      ludus_mattermost_site_url: http://10.2.99.30
+      ludus_mattermost_teams:
+        - name: ludus
+          display_name: Ludus
+          private: true
+      ludus_mattermost_users:
+        - username: andrew
+          password: password
+          mattermost_role: system_admin
+          teams:
+            - name: ludus
+              role: team_admin
+        - username: elastic
+          password: password
+          mattermost_role: system_user
+          teams:
+            - name: ludus
+              role: team_user
 ```
+
+After deployment, browse to `http://10.2.99.30` and sign in with a declared
+account. The role creates the accounts and their team memberships.
+
+## Upgrade Behavior
+
+Set `ludus_mattermost_version`, `ludus_mattermost_download_url`, and
+`ludus_mattermost_download_checksum` to a matching release. Each version is
+unpacked into its own release directory and `/opt/mattermost` is switched to the
+selected release. Database, uploaded files, configuration, plugins, and logs
+remain in persistent directories.
 
 ## License
 
-[//]: # (If you change the License type, be sure to change the actual LICENSE file as well)
 MIT
 
 ## Author Information
 
-This role was created by [{{Your Github Username}}](https://github.com/{{ your github username }}), for [Ludus](https://ludus.cloud/).
+Created by Andrew Gomez for [Ludus](https://ludus.cloud/).

@@ -1,30 +1,791 @@
 ---
-## These are just examples - replace with your tasks
-- name: Debug
-  ansible.builtin.debug:
-    var: ludus_dns_server
+- name: Install and configure Mattermost
+  become: true
+  block:
+    - name: Validate the target and role variables
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version is version('22.04', '>=')
+          - ansible_architecture in ['x86_64', 'amd64']
+          - ansible_service_mgr == "systemd"
+          - ludus_mattermost_database_name is match('^[A-Za-z_][A-Za-z0-9_]*$')
+          - ludus_mattermost_database_user is match('^[A-Za-z_][A-Za-z0-9_]*$')
+          - ludus_mattermost_download_checksum is match('^sha256:[0-9a-f]{64}$')
+          - ludus_mattermost_users | length == 0 or ludus_mattermost_teams | length > 0
+          - >-
+            ludus_mattermost_users | length == 0
+            or (ludus_mattermost_users
+                | selectattr('mattermost_role', 'defined')
+                | selectattr('mattermost_role', 'equalto', 'system_admin')
+                | list | length) > 0
+          - >-
+            ludus_mattermost_teams | map(attribute='name') | list | unique | length
+            == ludus_mattermost_teams | length
+          - >-
+            ludus_mattermost_users | map(attribute='username') | list | unique | length
+            == ludus_mattermost_users | length
+        fail_msg: >-
+          ludus_mattermost supports 64-bit x86 Ubuntu 22.04 or newer with
+          systemd. Database identifiers, teams, and usernames must be valid and
+          unique. At least one team is required when users are declared.
+          At least one declared user must have mattermost_role: system_admin so
+          the role can reconcile team membership roles through the Mattermost API.
 
-- name: Message
-  ansible.builtin.debug:
-    msg: Put your ansible tasks here
+    - name: Validate declared Mattermost teams
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.name is defined
+          - item.name | length >= 2
+          - item.name | length <= 64
+          - item.name is match('^[a-z0-9][a-z0-9-]+$')
+          - item.display_name is defined
+          - item.display_name | length >= 1
+          - item.display_name | length <= 64
+          - item.private is not defined or item.private is boolean
+        fail_msg: >-
+          Every ludus_mattermost_teams entry must contain a unique, URL-safe
+          lowercase name and a display_name. The optional private field is a boolean.
+      loop: "{{ ludus_mattermost_teams }}"
+      loop_control:
+        label: "{{ item.name | default('invalid-team') }}"
 
-- name: General purpose caching downloader example (Windows)
-  ansible.builtin.include_tasks:
-    file: download_file.yml
-  vars:
-    ludus_download_file_name: adkwinpesetup.exe
-    ludus_download_file_url: https://download.microsoft.com/download/0/1/C/01CC78AA-B53B-4884-B7EA-74F2878AA79F/adk/adksetup.exe
-    ludus_download_file_host_path: "C:\\ludus\\sccm"
-    # Only use checksums for files that do not update!
-    ludus_download_file_checksum: "sha256:666c4b0813e80ff52b564b4d261e26d1e6e48023164a26a684bff24d12dc2a78"
+    - name: Validate declared Mattermost users
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.username is defined
+          - item.username | length >= 3
+          - item.username | length <= 64
+          - item.username is match('^[a-z0-9][a-z0-9._-]+$')
+          - item.password is defined
+          - item.password | string | length >= 8
+          - item.email is not defined or item.email | length > 3
+          - item.mattermost_role is defined
+          - item.mattermost_role in ['system_user', 'system_admin']
+          - item.teams is defined
+          - item.teams is sequence
+          - item.teams is not string
+          - item.teams is not mapping
+          - item.teams | length > 0
+          - >-
+            item.teams | map(attribute='name') | list | unique | length
+            == item.teams | length
+        fail_msg: >-
+          Every ludus_mattermost_users entry must contain a valid lowercase
+          username, a password of at least eight characters, a mattermost_role
+          (system_user or system_admin), and unique team memberships.
+      loop: "{{ ludus_mattermost_users }}"
+      loop_control:
+        label: "{{ item.username | default('invalid-user') }}"
+      no_log: true
 
-- name: General purpose caching downloader example (Linux)
-  ansible.builtin.include_tasks:
-    file: download_file.yml
-  vars:
-    ludus_download_file_name: elastic-agent-8.13.1-linux-x86_64.tar.gz
-    ludus_download_file_url: https://artifacts.elastic.co/downloads/beats/elastic-agent/elastic-agent-8.13.1-linux-x86_64.tar.gz
-    ludus_download_file_host_path: /opt/elastic
-    # Only use checksums for files that do not update!
-    ludus_download_file_checksum: "sha512:a91a09124eacfdce9cb8d6876ae2896ad0f0682ca8e112ccf2ec5660f3ec4db96b230869f5dc5011136a15d2882a58b71e45775843f31c282ee8c8db9524a27f"
-## Replace above with your tasks
+    - name: Validate declared Mattermost team memberships
+      ansible.builtin.assert:
+        that:
+          - item.1 is mapping
+          - item.1.name is defined
+          - item.1.name in (ludus_mattermost_teams | map(attribute='name') | list)
+          - item.1.role is defined
+          - item.1.role in ['team_user', 'team_admin']
+        fail_msg: >-
+          Every user team membership must reference a declared team and define
+          role as team_user or team_admin.
+      loop: "{{ ludus_mattermost_users | subelements('teams') }}"
+      loop_control:
+        label: >-
+          {{ item.0.username | default('invalid-user') }} ->
+          {{ item.1.name | default('invalid-team') }}
+      no_log: true
+
+    - name: Install operating system dependencies
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - nginx
+          - openssl
+          - postgresql
+          - python3-psycopg2
+          - tar
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure PostgreSQL is enabled and running
+      ansible.builtin.service:
+        name: postgresql
+        enabled: true
+        state: started
+
+    - name: Create Mattermost group
+      ansible.builtin.group:
+        name: "{{ ludus_mattermost_group }}"
+        system: true
+        state: present
+
+    - name: Create Mattermost service account
+      ansible.builtin.user:
+        name: "{{ ludus_mattermost_user }}"
+        group: "{{ ludus_mattermost_group }}"
+        home: "{{ ludus_mattermost_state_path }}"
+        shell: /usr/sbin/nologin
+        create_home: false
+        system: true
+        state: present
+
+    - name: Create Mattermost configuration directory
+      ansible.builtin.file:
+        path: /etc/mattermost
+        state: directory
+        owner: root
+        group: "{{ ludus_mattermost_group }}"
+        mode: "0750"
+
+    - name: Check for an existing generated database password
+      ansible.builtin.stat:
+        path: /etc/mattermost/db-password
+      register: ludus_mattermost_password_file
+
+    - name: Generate a database password on first install
+      ansible.builtin.command:
+        cmd: openssl rand -hex 24
+      register: ludus_mattermost_generated_password
+      changed_when: true
+      no_log: true
+      when:
+        - ludus_mattermost_database_password | length == 0
+        - not ludus_mattermost_password_file.stat.exists
+
+    - name: Persist the Mattermost database password
+      ansible.builtin.copy:
+        content: >-
+          {{ ludus_mattermost_database_password
+             if ludus_mattermost_database_password | length > 0
+             else ludus_mattermost_generated_password.stdout }}
+        dest: /etc/mattermost/db-password
+        owner: root
+        group: "{{ ludus_mattermost_group }}"
+        mode: "0640"
+      no_log: true
+      when: >-
+        ludus_mattermost_database_password | length > 0
+        or not ludus_mattermost_password_file.stat.exists
+
+    - name: Read the persisted Mattermost database password
+      ansible.builtin.slurp:
+        src: /etc/mattermost/db-password
+      register: ludus_mattermost_password_slurp
+      no_log: true
+
+    - name: Set the effective Mattermost database password
+      ansible.builtin.set_fact:
+        ludus_mattermost_effective_database_password: >-
+          {{ ludus_mattermost_password_slurp.content | b64decode | trim }}
+      no_log: true
+
+    - name: Create Mattermost PostgreSQL user
+      community.postgresql.postgresql_user:
+        name: "{{ ludus_mattermost_database_user }}"
+        password: "{{ ludus_mattermost_effective_database_password }}"
+        login_unix_socket: /var/run/postgresql
+        state: present
+      become_user: postgres
+      no_log: true
+
+    - name: Create Mattermost PostgreSQL database
+      community.postgresql.postgresql_db:
+        name: "{{ ludus_mattermost_database_name }}"
+        owner: "{{ ludus_mattermost_database_user }}"
+        login_unix_socket: /var/run/postgresql
+        state: present
+      become_user: postgres
+
+    - name: Ensure the Mattermost database user owns the public schema
+      community.postgresql.postgresql_query:
+        login_db: "{{ ludus_mattermost_database_name }}"
+        login_unix_socket: /var/run/postgresql
+        query: >-
+          ALTER SCHEMA public OWNER TO "{{ ludus_mattermost_database_user }}"
+      become_user: postgres
+      changed_when: false
+
+    - name: Cache and copy the Mattermost release archive
+      ansible.builtin.include_tasks:
+        file: download_file.yml
+      vars:
+        role_name: ludus_mattermost
+        ludus_download_file_name: >-
+          mattermost-{{ ludus_mattermost_edition }}-{{ ludus_mattermost_version }}-linux-amd64.tar.gz
+        ludus_download_file_url: "{{ ludus_mattermost_download_url }}"
+        ludus_download_file_checksum: "{{ ludus_mattermost_download_checksum }}"
+        ludus_download_file_host_path: "{{ ludus_mattermost_archive_path }}"
+
+    - name: Create Mattermost releases directory
+      ansible.builtin.file:
+        path: "{{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Unpack the selected Mattermost release
+      ansible.builtin.unarchive:
+        src: >-
+          {{ ludus_mattermost_archive_path }}/mattermost-{{ ludus_mattermost_edition }}-{{ ludus_mattermost_version }}-linux-amd64.tar.gz
+        dest: "{{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}"
+        remote_src: true
+        creates: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost/bin/mattermost
+      notify: Restart Mattermost
+
+    - name: Set ownership of the selected Mattermost release directory
+      ansible.builtin.file:
+        path: "{{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost"
+        state: directory
+        owner: "{{ ludus_mattermost_user }}"
+        group: "{{ ludus_mattermost_group }}"
+
+    - name: Create persistent Mattermost directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ ludus_mattermost_user }}"
+        group: "{{ ludus_mattermost_group }}"
+        mode: "0750"
+      loop:
+        - "{{ ludus_mattermost_state_path }}"
+        - "{{ ludus_mattermost_state_path }}/data"
+        - "{{ ludus_mattermost_state_path }}/config"
+        - "{{ ludus_mattermost_state_path }}/plugins"
+        - "{{ ludus_mattermost_state_path }}/client-plugins"
+        - "{{ ludus_mattermost_state_path }}/bleve-indexes"
+        - "{{ ludus_mattermost_log_path }}"
+
+    - name: Seed the persistent Mattermost configuration
+      ansible.builtin.copy:
+        src: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost/config/config.json
+        dest: "{{ ludus_mattermost_state_path }}/config/config.json"
+        remote_src: true
+        force: false
+        owner: "{{ ludus_mattermost_user }}"
+        group: "{{ ludus_mattermost_group }}"
+        mode: "0640"
+
+    - name: Inspect mutable Mattermost paths in the selected release
+      ansible.builtin.stat:
+        path: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost/{{ item.path }}
+        follow: false
+      loop:
+        - { path: data, target: "{{ ludus_mattermost_state_path }}/data" }
+        - { path: config, target: "{{ ludus_mattermost_state_path }}/config" }
+        - { path: logs, target: "{{ ludus_mattermost_log_path }}" }
+        - { path: plugins, target: "{{ ludus_mattermost_state_path }}/plugins" }
+        - { path: client/plugins, target: "{{ ludus_mattermost_state_path }}/client-plugins" }
+        - { path: bleve-indexes, target: "{{ ludus_mattermost_state_path }}/bleve-indexes" }
+      register: ludus_mattermost_mutable_path_stats
+
+    - name: Remove packaged mutable Mattermost directories from the selected release
+      ansible.builtin.file:
+        path: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost/{{ item.item.path }}
+        state: absent
+      loop: "{{ ludus_mattermost_mutable_path_stats.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+      when:
+        - item.stat.exists | default(false)
+        - not item.stat.islnk | default(false)
+
+    - name: Link mutable Mattermost paths to persistent storage
+      ansible.builtin.file:
+        src: "{{ item.target }}"
+        path: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost/{{ item.path }}
+        state: link
+        force: true
+        owner: "{{ ludus_mattermost_user }}"
+        group: "{{ ludus_mattermost_group }}"
+      loop:
+        - { path: data, target: "{{ ludus_mattermost_state_path }}/data" }
+        - { path: config, target: "{{ ludus_mattermost_state_path }}/config" }
+        - { path: logs, target: "{{ ludus_mattermost_log_path }}" }
+        - { path: plugins, target: "{{ ludus_mattermost_state_path }}/plugins" }
+        - { path: client/plugins, target: "{{ ludus_mattermost_state_path }}/client-plugins" }
+        - { path: bleve-indexes, target: "{{ ludus_mattermost_state_path }}/bleve-indexes" }
+
+    - name: Inspect the Mattermost install path
+      ansible.builtin.stat:
+        path: "{{ ludus_mattermost_install_path }}"
+        follow: false
+      register: ludus_mattermost_install_path_stat
+
+    - name: Refuse to replace an unmanaged Mattermost installation
+      ansible.builtin.assert:
+        that:
+          - >-
+            not ludus_mattermost_install_path_stat.stat.exists
+            or ludus_mattermost_install_path_stat.stat.islnk | default(false)
+        fail_msg: >-
+          {{ ludus_mattermost_install_path }} already exists and is not a
+          role-managed symlink. Move or migrate it before running this role.
+
+    - name: Activate the selected Mattermost release
+      ansible.builtin.file:
+        src: >-
+          {{ ludus_mattermost_releases_path }}/{{ ludus_mattermost_version }}/mattermost
+        path: "{{ ludus_mattermost_install_path }}"
+        state: link
+        force: true
+      notify: Restart Mattermost
+
+    - name: Write Mattermost service environment
+      ansible.builtin.template:
+        src: mattermost.env.j2
+        dest: /etc/mattermost/mattermost.env
+        owner: root
+        group: "{{ ludus_mattermost_group }}"
+        mode: "0640"
+      no_log: true
+      notify: Restart Mattermost
+
+    - name: Install Mattermost systemd service
+      ansible.builtin.template:
+        src: mattermost.service.j2
+        dest: /etc/systemd/system/mattermost.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart Mattermost
+
+    - name: Install Mattermost NGINX site
+      ansible.builtin.template:
+        src: nginx-mattermost.conf.j2
+        dest: /etc/nginx/sites-available/mattermost
+        owner: root
+        group: root
+        mode: "0644"
+      when: ludus_mattermost_nginx_enabled | bool
+      notify: Restart NGINX
+
+    - name: Enable Mattermost NGINX site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/mattermost
+        path: /etc/nginx/sites-enabled/mattermost
+        state: link
+      when: ludus_mattermost_nginx_enabled | bool
+      notify: Restart NGINX
+
+    - name: Disable the default NGINX site
+      ansible.builtin.file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      when: ludus_mattermost_nginx_enabled | bool
+      notify: Restart NGINX
+
+    - name: Validate NGINX configuration
+      ansible.builtin.command:
+        cmd: nginx -t
+      changed_when: false
+      when: ludus_mattermost_nginx_enabled | bool
+
+    - name: Flush service handlers before health checks
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable and start Mattermost
+      ansible.builtin.service:
+        name: mattermost
+        enabled: true
+        state: started
+
+    - name: Enable and start NGINX
+      ansible.builtin.service:
+        name: nginx
+        enabled: true
+        state: started
+      when: ludus_mattermost_nginx_enabled | bool
+
+    - name: Wait for the Mattermost API to become healthy
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8065/api/v4/system/ping
+        method: GET
+        status_code: 200
+        return_content: true
+      register: ludus_mattermost_healthcheck
+      retries: "{{ ludus_mattermost_healthcheck_retries }}"
+      delay: "{{ ludus_mattermost_healthcheck_delay }}"
+      until:
+        - ludus_mattermost_healthcheck.status == 200
+        - ludus_mattermost_healthcheck.json.status == "OK"
+
+    - name: List existing Mattermost teams
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - team
+          - list
+          - --local
+          - --json
+      become_user: "{{ ludus_mattermost_user }}"
+      register: ludus_mattermost_team_list
+      changed_when: false
+
+    - name: Record existing Mattermost teams
+      ansible.builtin.set_fact:
+        ludus_mattermost_existing_teams: >-
+          {{ (ludus_mattermost_team_list.stdout | from_json) | default([], true) }}
+
+    - name: Create missing Mattermost teams
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              ludus_mattermost_install_path + '/bin/mmctl',
+              'team', 'create',
+              '--name', item.name,
+              '--display-name', item.display_name,
+              '--local'
+            ]
+            + (['--private'] if item.private | default(true) | bool else [])
+          }}
+      become_user: "{{ ludus_mattermost_user }}"
+      changed_when: true
+      when: >-
+        item.name not in
+        (ludus_mattermost_existing_teams | map(attribute='name') | list)
+      loop: "{{ ludus_mattermost_teams }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Look up declared Mattermost users before creation
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - user
+          - search
+          - "{{ item }}"
+          - --local
+          - --json
+      become_user: "{{ ludus_mattermost_user }}"
+      register: ludus_mattermost_user_search_before_creation
+      changed_when: false
+      failed_when: >-
+        ludus_mattermost_user_search_before_creation.rc not in [0, 1]
+        or (ludus_mattermost_user_search_before_creation.rc == 1
+            and 'not found' not in ludus_mattermost_user_search_before_creation.stderr)
+      loop: "{{ ludus_mattermost_users | map(attribute='username') | list }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Create missing Mattermost users
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              ludus_mattermost_install_path + '/bin/mmctl',
+              'user', 'create',
+              '--email', item.email | default(item.username + '@' + ludus_mattermost_user_email_domain, true),
+              '--username', item.username,
+              '--password', item.password,
+              '--disable-welcome-email',
+              '--local'
+            ]
+            + (['--firstname', item.first_name] if item.first_name is defined else [])
+            + (['--lastname', item.last_name] if item.last_name is defined else [])
+            + (['--nickname', item.nickname] if item.nickname is defined else [])
+            + (['--system-admin'] if item.mattermost_role == 'system_admin' else [])
+            + (['--email-verified'] if item.email_verified | default(true) | bool else [])
+          }}
+      become_user: "{{ ludus_mattermost_user }}"
+      changed_when: true
+      loop: "{{ ludus_mattermost_users }}"
+      loop_control:
+        label: "{{ item.username }}"
+        index_var: ludus_mattermost_user_index
+      when: >-
+        ludus_mattermost_user_search_before_creation.results[ludus_mattermost_user_index].rc == 1
+      no_log: true
+
+    - name: Look up declared Mattermost users after creation
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - user
+          - search
+          - "{{ item }}"
+          - --local
+          - --json
+      become_user: "{{ ludus_mattermost_user }}"
+      register: ludus_mattermost_user_details
+      changed_when: false
+      loop: "{{ ludus_mattermost_users | map(attribute='username') | list }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Promote declared Mattermost system administrators
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - roles
+          - system-admin
+          - "{{ item.username }}"
+          - --local
+      become_user: "{{ ludus_mattermost_user }}"
+      changed_when: true
+      when:
+        - item.mattermost_role == 'system_admin'
+        - >-
+          'system_admin' not in
+          ((ludus_mattermost_user_details.results[ludus_mattermost_user_index].stdout
+            | from_json).roles.split())
+      loop: "{{ ludus_mattermost_users }}"
+      loop_control:
+        label: "{{ item.username }}"
+        index_var: ludus_mattermost_user_index
+
+    - name: Reconcile declared Mattermost system users
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - roles
+          - member
+          - "{{ item.username }}"
+          - --local
+      become_user: "{{ ludus_mattermost_user }}"
+      changed_when: true
+      when:
+        - item.mattermost_role == 'system_user'
+        - >-
+          'system_admin' in
+          ((ludus_mattermost_user_details.results[ludus_mattermost_user_index].stdout
+            | from_json).roles.split())
+      loop: "{{ ludus_mattermost_users }}"
+      loop_control:
+        label: "{{ item.username }}"
+        index_var: ludus_mattermost_user_index
+
+    - name: Select the Mattermost API administrator
+      ansible.builtin.set_fact:
+        ludus_mattermost_api_admin: >-
+          {{ ludus_mattermost_users
+             | selectattr('mattermost_role', 'equalto', 'system_admin')
+             | first }}
+      when: ludus_mattermost_users | length > 0
+      no_log: true
+
+    - name: Open a Mattermost API administration session
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8065/api/v4/users/login
+        method: POST
+        body_format: json
+        body:
+          login_id: "{{ ludus_mattermost_api_admin.username }}"
+          password: "{{ ludus_mattermost_api_admin.password }}"
+        status_code: 200
+        return_content: false
+      register: ludus_mattermost_api_login
+      when: ludus_mattermost_users | length > 0
+      changed_when: false
+      no_log: true
+
+    - name: Refresh Mattermost team records after creation
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - team
+          - list
+          - --local
+          - --json
+      become_user: "{{ ludus_mattermost_user }}"
+      register: ludus_mattermost_team_list_after_creation
+      changed_when: false
+
+    - name: Record current Mattermost teams
+      ansible.builtin.set_fact:
+        ludus_mattermost_team_records: >-
+          {{ (ludus_mattermost_team_list_after_creation.stdout | from_json)
+             | default([], true) }}
+        ludus_mattermost_desired_memberships: []
+
+    - name: Build desired Mattermost team memberships
+      ansible.builtin.set_fact:
+        ludus_mattermost_desired_memberships: >-
+          {{
+            ludus_mattermost_desired_memberships
+            + [{
+              'username': item.0.username,
+              'team_name': item.1.name,
+              'role': item.1.role,
+              'api_roles': ('team_user team_admin'
+                            if item.1.role == 'team_admin'
+                            else 'team_user'),
+              'user_id': ((ludus_mattermost_user_details.results
+                           | selectattr('item', 'equalto', item.0.username)
+                           | first).stdout | from_json).id,
+              'team_id': (ludus_mattermost_team_records
+                          | selectattr('name', 'equalto', item.1.name)
+                          | first).id
+            }]
+          }}
+      loop: "{{ ludus_mattermost_users | subelements('teams') }}"
+      loop_control:
+        label: "{{ item.0.username }} -> {{ item.1.name }} ({{ item.1.role }})"
+
+    - name: Look up declared Mattermost team memberships
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:8065/api/v4/users/{{ item.user_id }}/teams/members
+        method: GET
+        headers:
+          Authorization: "Bearer {{ ludus_mattermost_api_login.token }}"
+        status_code: 200
+        return_content: true
+      register: ludus_mattermost_team_membership_before_add
+      changed_when: false
+      loop: "{{ ludus_mattermost_desired_memberships }}"
+      loop_control:
+        label: "{{ item.username }} -> {{ item.team_name }}"
+      no_log: true
+
+    - name: Add missing Mattermost team memberships
+      ansible.builtin.command:
+        argv:
+          - "{{ ludus_mattermost_install_path }}/bin/mmctl"
+          - team
+          - users
+          - add
+          - "{{ item.team_name }}"
+          - "{{ item.username }}"
+          - --local
+      become_user: "{{ ludus_mattermost_user }}"
+      changed_when: true
+      when: >-
+        item.team_id not in
+        (ludus_mattermost_team_membership_before_add.results[
+          ludus_mattermost_membership_index
+        ].json | map(attribute='team_id') | list)
+      loop: "{{ ludus_mattermost_desired_memberships }}"
+      loop_control:
+        label: "{{ item.username }} -> {{ item.team_name }}"
+        index_var: ludus_mattermost_membership_index
+
+    - name: Read current Mattermost team membership roles
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:8065/api/v4/users/{{ item.user_id }}/teams/members
+        method: GET
+        headers:
+          Authorization: "Bearer {{ ludus_mattermost_api_login.token }}"
+        status_code: 200
+        return_content: true
+      register: ludus_mattermost_team_membership_roles
+      changed_when: false
+      loop: "{{ ludus_mattermost_desired_memberships }}"
+      loop_control:
+        label: "{{ item.username }} -> {{ item.team_name }}"
+      no_log: true
+
+    - name: Reconcile Mattermost team membership roles
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:8065/api/v4/teams/{{ item.team_id }}/members/{{ item.user_id }}/roles
+        method: PUT
+        headers:
+          Authorization: "Bearer {{ ludus_mattermost_api_login.token }}"
+        body_format: json
+        body:
+          roles: "{{ item.api_roles }}"
+        status_code: 200
+        return_content: true
+      when: >-
+        (ludus_mattermost_team_membership_roles.results[
+           ludus_mattermost_membership_index
+         ].json | selectattr('team_id', 'equalto', item.team_id) | first).roles
+        != item.api_roles
+      loop: "{{ ludus_mattermost_desired_memberships }}"
+      loop_control:
+        label: "{{ item.username }} -> {{ item.team_name }} ({{ item.role }})"
+        index_var: ludus_mattermost_membership_index
+      no_log: true
+
+    - name: Verify declared Mattermost team membership roles
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:8065/api/v4/users/{{ item.user_id }}/teams/members
+        method: GET
+        headers:
+          Authorization: "Bearer {{ ludus_mattermost_api_login.token }}"
+        status_code: 200
+        return_content: true
+      register: ludus_mattermost_verified_team_memberships
+      failed_when: >-
+        ludus_mattermost_verified_team_memberships.status != 200
+        or (ludus_mattermost_verified_team_memberships.json
+            | selectattr('team_id', 'equalto', item.team_id)
+            | first).roles != item.api_roles
+      changed_when: false
+      loop: "{{ ludus_mattermost_desired_memberships }}"
+      loop_control:
+        label: "{{ item.username }} -> {{ item.team_name }} ({{ item.role }})"
+      no_log: true
+
+    - name: Verify declared Mattermost user logins through NGINX
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:{{ ludus_mattermost_nginx_listen_port }}/api/v4/users/login
+        method: POST
+        body_format: json
+        body:
+          login_id: "{{ item.username }}"
+          password: "{{ item.password }}"
+        status_code: 200
+        return_content: false
+      register: ludus_mattermost_login_verification
+      loop: "{{ ludus_mattermost_users }}"
+      loop_control:
+        label: "{{ item.username }}"
+      when:
+        - ludus_mattermost_verify_user_logins | bool
+        - ludus_mattermost_nginx_enabled | bool
+      changed_when: false
+      no_log: true
+
+    - name: Close Mattermost login verification sessions
+      ansible.builtin.uri:
+        url: >-
+          http://127.0.0.1:{{ ludus_mattermost_nginx_listen_port }}/api/v4/users/logout
+        method: POST
+        headers:
+          Authorization: "Bearer {{ item.token }}"
+        status_code: 200
+        return_content: false
+      loop: "{{ ludus_mattermost_login_verification.results | default([]) }}"
+      when:
+        - ludus_mattermost_verify_user_logins | bool
+        - ludus_mattermost_nginx_enabled | bool
+        - item.status == 200
+      changed_when: false
+      no_log: true
+
+    - name: Close the Mattermost API administration session
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8065/api/v4/users/logout
+        method: POST
+        headers:
+          Authorization: "Bearer {{ ludus_mattermost_api_login.token }}"
+        status_code: 200
+        return_content: false
+      when: ludus_mattermost_users | length > 0
+      changed_when: false
+      no_log: true
+
+    - name: Verify the NGINX reverse proxy
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ ludus_mattermost_nginx_listen_port }}/api/v4/system/ping"
+        method: GET
+        status_code: 200
+      when: ludus_mattermost_nginx_enabled | bool

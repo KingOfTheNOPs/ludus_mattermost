@@ -1,4 +1,50 @@
 ---
-# Role variables should all be prefaced with the name of the role to avoid
-# name conflicts with other roles
-ludus_thing_variable1: true
+# Mattermost release. Keep the URL and checksum aligned when changing versions.
+ludus_mattermost_version: "11.9.0"
+ludus_mattermost_edition: team
+ludus_mattermost_download_url: >-
+  https://releases.mattermost.com/{{ ludus_mattermost_version }}/mattermost-{{ ludus_mattermost_edition }}-{{ ludus_mattermost_version }}-linux-amd64.tar.gz
+ludus_mattermost_download_checksum: "sha256:5f1172535f43a5444a0896e8ad3ca2dbef7b2c20ca4e616a92691eaca03ae05f"
+
+# Service identity and filesystem layout.
+ludus_mattermost_user: mattermost
+ludus_mattermost_group: mattermost
+ludus_mattermost_install_path: /opt/mattermost
+ludus_mattermost_releases_path: /opt/mattermost-releases
+ludus_mattermost_state_path: /var/lib/mattermost
+ludus_mattermost_log_path: /var/log/mattermost
+ludus_mattermost_archive_path: /var/cache/ludus_mattermost
+
+# Mattermost service configuration.
+ludus_mattermost_site_url: "http://{{ ansible_host | default(ansible_default_ipv4.address) }}"
+ludus_mattermost_listen_address: ":8065"
+ludus_mattermost_service_environment: {}
+
+# Optional declarative teams and users. When users are declared, each user must
+# define a Mattermost system role and at least one team membership with a role.
+# Email defaults to <username>@mattermost.local when omitted. Existing passwords
+# are not modified.
+ludus_mattermost_teams: []
+ludus_mattermost_users: []
+ludus_mattermost_user_email_domain: mattermost.local
+ludus_mattermost_enable_local_mode: "{{ ludus_mattermost_users | length > 0 }}"
+ludus_mattermost_verify_user_logins: false
+
+# Local PostgreSQL configuration. Leave the password empty to generate and
+# persist a random password on the target VM during the first run.
+ludus_mattermost_database_name: mattermost
+ludus_mattermost_database_user: mmuser
+ludus_mattermost_database_password: ""
+ludus_mattermost_database_host: 127.0.0.1
+ludus_mattermost_database_port: 5432
+ludus_mattermost_database_sslmode: disable
+
+# NGINX reverse proxy configuration.
+ludus_mattermost_nginx_enabled: true
+ludus_mattermost_nginx_listen_port: 80
+ludus_mattermost_nginx_server_name: "_"
+ludus_mattermost_nginx_client_max_body_size: 100m
+
+# Health check behavior.
+ludus_mattermost_healthcheck_retries: 30
+ludus_mattermost_healthcheck_delay: 2

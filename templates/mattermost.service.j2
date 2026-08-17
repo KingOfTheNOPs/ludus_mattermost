@@ -1,0 +1,21 @@
+[Unit]
+Description=Mattermost collaboration server
+After=network-online.target postgresql.service
+Wants=network-online.target
+Requires=postgresql.service
+
+[Service]
+Type=notify
+User={{ ludus_mattermost_user }}
+Group={{ ludus_mattermost_group }}
+WorkingDirectory={{ ludus_mattermost_install_path }}
+EnvironmentFile=/etc/mattermost/mattermost.env
+ExecStart={{ ludus_mattermost_install_path }}/bin/mattermost
+TimeoutStartSec=3600
+KillMode=mixed
+Restart=always
+RestartSec=10
+LimitNOFILE=49152
+
+[Install]
+WantedBy=multi-user.target

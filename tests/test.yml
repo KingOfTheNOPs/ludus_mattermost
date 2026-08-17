@@ -1,0 +1,6 @@
+---
+- name: Verify ludus_mattermost role syntax
+  hosts: all
+  gather_facts: true
+  roles:
+    - ludus-role-mattermost

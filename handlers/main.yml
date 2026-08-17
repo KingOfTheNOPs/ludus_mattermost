@@ -1,0 +1,17 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  listen: Reload systemd
+
+- name: Restart Mattermost
+  ansible.builtin.service:
+    name: mattermost
+    state: restarted
+  listen: Restart Mattermost
+
+- name: Restart NGINX
+  ansible.builtin.service:
+    name: nginx
+    state: restarted
+  listen: Restart NGINX

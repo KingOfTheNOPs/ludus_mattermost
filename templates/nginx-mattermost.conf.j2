@@ -1,0 +1,25 @@
+upstream mattermost_backend {
+    server 127.0.0.1:8065;
+    keepalive 32;
+}
+
+server {
+    listen {{ ludus_mattermost_nginx_listen_port }} default_server;
+    listen [::]:{{ ludus_mattermost_nginx_listen_port }} default_server;
+    server_name {{ ludus_mattermost_nginx_server_name }};
+
+    client_max_body_size {{ ludus_mattermost_nginx_client_max_body_size }};
+
+    location / {
+        proxy_pass http://mattermost_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 90s;
+    }
+}
